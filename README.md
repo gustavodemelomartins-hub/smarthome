@@ -4,7 +4,7 @@ Aplicativo próprio de automação residencial. A primeira versão controla o **
 
 PWA instalável no iPhone e no Android, tema escuro, mobile-first.
 
-**App:** https://&lt;usuario&gt;.github.io/smarthome/
+**App:** https://gustavodemelomartins-hub.github.io/smarthome/
 
 ## Instalar no celular
 
