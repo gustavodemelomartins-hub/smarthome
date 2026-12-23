@@ -3,3 +3,15 @@ dist
 *.log
 .DS_Store
 .claude
+
+# Credenciais (nunca publicar)
+secrets.h
+.env
+.env.*
+
+# Binários de firmware (podem conter credenciais compiladas)
+*.bin
+*.elf
+*.hex
+*.map
+build/
