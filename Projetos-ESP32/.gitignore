@@ -1,4 +1,5 @@
-secrets.h
+secrets*.h
+!secrets.example.h
 build/
 *.bin
 *.elf
