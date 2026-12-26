@@ -35,6 +35,7 @@ arduino-cli monitor -p COM3 -c baudrate=115200
 | 01 | [01-blink-gpio23](01-blink-gpio23/) | LED no GPIO 23 pisca 1 s / 1 s | Validado |
 | 02 | [02-led-web](02-led-web/) | LED controlado pelo navegador do iPhone via Wi-Fi | Validado no iPhone |
 | 04 | [04-rele-rgb](04-rele-rgb/) | Relé no GPIO 25 aperta o botão da controladora RGB do mousepad | Validado (com 2N2222A) |
+| 05 | [05-servomotor](05-servomotor/) | Servo liberado e Modo Dança (servo + LED + relé RGB) | Validado na bancada, 45° a 135° |
 
 ## Credenciais
 
