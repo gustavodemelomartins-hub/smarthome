@@ -43,6 +43,8 @@ svg{width:100%;max-width:320px;height:auto;display:block;margin:0 auto}
 #arm{transform-origin:50px 128px;transition:transform .5s linear}
 .note{font-size:12px;color:var(--warn)}
 #gateCtl{display:grid;gap:16px;transition:opacity .2s}
+#calBox:not([hidden]){display:grid;gap:12px}
+.halt{background:var(--bad);border-color:var(--bad)}
 .lock{opacity:.35;pointer-events:none}
 .armbtn{padding:10px 14px;font-size:14px;flex:none}
 .armbtn.on{background:var(--bad);border-color:var(--bad)}
@@ -90,17 +92,29 @@ footer{color:var(--mut);font-size:12px;text-align:center}
       <div><div id="gateState" class="big">—</div><div id="gateSub" class="sub">Posição comandada: —</div></div>
       <button id="armBtn" class="armbtn">Ativar servo</button>
     </div>
+    <div class="sub">Limites: <b id="gLim">—</b> · Velocidade: <b id="gVel">—</b> · Ciclos: <b id="gCyc">—</b></div>
+    <button data-g="halt" class="halt">Parar imediatamente</button>
     <div id="gateCtl" class="lock">
       <div class="btns"><button data-g="close">Fechar</button><button data-g="stop">Parar</button><button data-g="open">Abrir</button></div>
       <div>
         <label for="ang"><span>Ângulo manual</span><b id="angTxt">—</b></label>
         <input id="ang" type="range" min="45" max="135" step="1" value="90">
-        <div class="hint"><span>45° fechado</span><span>135° aberto</span></div>
+        <div class="hint"><span id="angMin">—</span><span id="angMax">—</span></div>
       </div>
       <div>
-        <label for="dps"><span>Velocidade do movimento</span><b id="dpsTxt">—</b></label>
-        <input id="dps" type="range" min="10" max="90" step="5" value="30">
-        <div class="hint"><span>Lento</span><span>Rápido</span></div>
+        <label for="pct"><span>Velocidade do movimento</span><b id="pctTxt">—</b></label>
+        <input id="pct" type="range" min="1" max="100" step="1" value="5">
+        <div class="hint"><span>Lento</span><span>Direto</span></div>
+      </div>
+      <div>
+        <div class="sub" style="margin-bottom:8px">Testes de desempenho</div>
+        <div class="btns" style="--n:2"><button data-g="center">Centralizar</button><button id="maxBtn">Velocidade máxima</button><button data-g="sweep">Curso máximo calibrado</button><button data-g="loop">Movimento contínuo</button></div>
+      </div>
+      <button id="calBtn">Calibrar limites</button>
+      <div id="calBox" hidden>
+        <div class="btns" style="--n:4"><button data-jog="-5">−5°</button><button data-jog="-1">−1°</button><button data-jog="1">+1°</button><button data-jog="5">+5°</button></div>
+        <div class="btns"><button data-lim="min">Salvar mínimo</button><button data-lim="max">Salvar máximo</button><button data-lim="reset">Voltar a 45–135</button></div>
+        <div class="note">Avance aos poucos. Se o servo zumbir ou travar, volte alguns graus antes de salvar.</div>
       </div>
     </div>
     <div class="note">⚠︎ Mostra a posição <b>comandada</b> ao servo. Sem sensor de posição, o movimento real não é confirmado. O servo começa desativado e volta a desativado a cada reinício.</div>
@@ -115,22 +129,23 @@ footer{color:var(--mut);font-size:12px;text-align:center}
     </div>
     <div class="sub" aria-live="off"><div>Servo: <b id="dServo">—</b></div><div>LED: <b id="dLed">—</b></div><div>Relé RGB: <b id="dRelay">—</b></div></div>
     <div><label for="d-speed"><span>Velocidade geral</span><b></b></label><input id="d-speed" data-d="speed" type="range" min="1" max="100"></div>
-    <div><label for="d-servo"><span>Velocidade do servo</span><b></b></label><input id="d-servo" data-d="servo" type="range" min="25" max="100" step="25"></div>
+    <div><label for="d-servo"><span>Velocidade do servo</span><b></b></label><input id="d-servo" data-d="servo" type="range" min="1" max="100"></div>
     <div><label for="d-amp"><span>Amplitude do servo</span><b></b></label><input id="d-amp" data-d="amp" type="range" min="5" max="45"></div>
     <div><label for="d-led"><span>Piscadas do LED</span><b></b></label><input id="d-led" data-d="led" type="range" min="1" max="10"></div>
     <div>
       <label for="d-relay"><span>Troca de efeito RGB</span><b></b></label><input id="d-relay" data-d="relay" type="range" min="1" max="8">
       <div class="hint"><span>Mais trocas</span><span>Menos trocas</span></div>
     </div>
-    <div class="note">⚠︎ Só na bancada, sem o motor do portão. O relé dá pulsos com no mínimo 2 s de intervalo. A dança para se o ESP32 perder o Wi-Fi.</div>
+    <div class="note">⚠︎ Só na bancada, sem o motor do portão. Para o servo ir ao máximo, deixe a velocidade geral e a do servo em 100%. O relé dá pulsos com no mínimo 2 s de intervalo. A dança para se o ESP32 perder o Wi-Fi.</div>
   </section>
 
   <footer id="info">—</footer>
 </main>
 <script>
-const $=id=>document.getElementById(id), spd=$('spd'), ang=$('ang'), dps=$('dps');
+const $=id=>document.getElementById(id), spd=$('spd'), ang=$('ang'), pct=$('pct');
 const NAMES={on:'Ligado',off:'Desligado',blink:'Piscando'};
-let dragSpd=false, dragAng=false, dragDps=false, armed=false, rgbLock=500, dance=null, dragD=null;
+let dragSpd=false, dragAng=false, dragPct=false, armed=false, rgbLock=500, dance=null, dragD=null, calib=false, gate=null;
+const pctText=v=>v>=100?'100% · direto':v+'%';
 function render(s){
   $('bulb').classList.toggle('on',s.led);
   $('ledState').textContent=s.led?'Aceso':'Apagado';
@@ -140,17 +155,26 @@ function render(s){
   $('rgbCount').textContent=s.rgb.count;rgbLock=s.rgb.lock;
   const g=s.gate, moving=g.angle!==g.target;
   armed=g.armed;
-  // Visual: 45° (fechado) = braço deitado, 135° (aberto) = braço em pé.
+  // Visual: mínimo = braço deitado, máximo = braço em pé; na calibração pode passar um pouco disso.
   $('arm').style.transform=`rotate(${-(g.angle-g.min)*90/(g.max-g.min)}deg)`;
   $('gateState').textContent=!g.armed?'Servo desativado':moving?(g.target>g.angle?'Abrindo…':'Fechando…'):g.angle===g.max?'Aberto':g.angle===g.min?'Fechado':`Parado em ${g.angle}°`;
   $('gateSub').textContent=`Posição comandada: ${g.angle}°`+(moving?` → ${g.target}°`:'');
+  if(g.armed&&(g.calib||g.sweep))$('gateState').textContent=g.calib?'Calibrando':g.sweep===1?'Curso calibrado':'Movimento contínuo';
+  $('gLim').textContent=`${g.min}° a ${g.max}°`;$('gCyc').textContent=g.cycles;
+  $('gVel').textContent=g.pct+'%';
+  ang.min=g.min;ang.max=g.max;$('angMin').textContent=g.min+'° fechado';$('angMax').textContent=g.max+'° aberto';
+  document.querySelector('[data-g=loop]').classList.toggle('sel',g.sweep===2);
+  document.querySelector('[data-g=sweep]').classList.toggle('sel',g.sweep===1);
+  $('maxBtn').classList.toggle('sel',g.pct===100);
+  calib=g.calib;$('calBox').hidden=!calib;$('calBtn').textContent=calib?'Concluir calibração':'Calibrar limites';$('calBtn').classList.toggle('sel',calib);
+  gate=g;$('d-amp').max=Math.ceil((g.max-g.min)/2);
   $('armBtn').textContent=g.armed?'Desativar servo':'Ativar servo';
   $('armBtn').classList.toggle('on',g.armed);
   $('gateCtl').classList.toggle('lock',!g.armed);
   document.querySelector('[data-g=open]').classList.toggle('sel',g.target===g.max);
   document.querySelector('[data-g=close]').classList.toggle('sel',g.target===g.min);
   if(!dragAng){ang.value=g.target;$('angTxt').textContent=g.target+'°'}
-  if(!dragDps){dps.value=g.dps;$('dpsTxt').textContent=g.dps+'°/s'}
+  if(!dragPct){pct.value=g.pct;$('pctTxt').textContent=pctText(g.pct)}
   const d=s.dance;
   dance=d;
   $('dState').textContent=d.on?'Dançando':'Parado';
@@ -166,7 +190,7 @@ function render(s){
 // Tempos calculados com os valores na tela, inclusive enquanto o dedo arrasta.
 function danceText(){
   const v=k=>+$('d-'+k).value, half=dance.half/1000/(v('speed')/100), sec=x=>x.toFixed(1).replace('.',',')+' s';
-  const T={speed:v('speed')+'%',servo:v('servo')+'%',amp:'±'+v('amp')+'°',led:v('led')+' por ciclo de '+sec(half*2),relay:'a cada '+sec(half*v('relay'))};
+  const T={speed:v('speed')+'%',servo:v('servo')+'% (com a geral: '+Math.max(1,Math.floor(v('servo')*v('speed')/100))+'%)',amp:v('amp')>=(gate.max-gate.min)/2?'curso todo':'±'+v('amp')+'°',led:v('led')+' por ciclo de '+sec(half*2),relay:'a cada '+sec(half*v('relay'))};
   for(const k in T)document.querySelector(`label[for=d-${k}] b`).textContent=T[k];
 }
 function online(ok){document.body.classList.toggle('off',!ok);document.querySelectorAll('.pill').forEach(p=>p.classList.toggle('ok',ok));document.querySelectorAll('[data-conn]').forEach(t=>t.textContent=ok?'ESP32 online':'ESP32 offline')}
@@ -195,8 +219,18 @@ $('armBtn').onclick=()=>{
   if(armed)return call('/api/gate/arm?on=0',1);
   if(confirm('Ativar o servo?\n\nEle vai para a posição comandada atual imediatamente. Confirme que a montagem está segura e sem carga.'))call('/api/gate/arm?on=1',1);
 };
-dps.oninput=()=>{dragDps=true;$('dpsTxt').textContent=dps.value+'°/s'};
-dps.onchange=()=>{dragDps=false;call('/api/gate/speed?dps='+dps.value,1)};
+pct.oninput=()=>{dragPct=true;$('pctTxt').textContent=pctText(+pct.value)};
+pct.onchange=()=>{dragPct=false;call('/api/gate/speed?pct='+pct.value,1)};
+$('maxBtn').onclick=()=>call('/api/gate/speed?pct=100',1);
+$('calBtn').onclick=()=>{
+  if(calib)return call('/api/gate/calib?on=0',1);
+  if(confirm('Entrar na calibração?\n\nNela o servo pode passar dos limites atuais, em passos de 1° ou 5°.'))call('/api/gate/calib?on=1',1);
+};
+document.querySelectorAll('[data-jog]').forEach(b=>b.onclick=()=>call('/api/gate?jog='+b.dataset.jog,1));
+document.querySelectorAll('[data-lim]').forEach(b=>b.onclick=()=>{
+  const k=b.dataset.lim, what=k==='reset'?'Voltar os limites para 45° a 135°?':`Salvar ${gate.angle}° como limite ${k==='min'?'mínimo':'máximo'}?\n\nTodas as funções, inclusive a dança, passam a usar esse limite. Confirme que o servo não está forçando.`;
+  if(confirm(what))call('/api/gate/limit?set='+k,1);
+});
 document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>call('/api/mode?m='+b.dataset.m,1));
 document.querySelectorAll('[data-g]').forEach(b=>b.onclick=()=>call('/api/gate?a='+b.dataset.g,1));
 spd.oninput=()=>{dragSpd=true;$('spdTxt').textContent=spd.value+' ms'};

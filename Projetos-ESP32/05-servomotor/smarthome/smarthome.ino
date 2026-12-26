@@ -5,6 +5,7 @@
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
 #include <esp_timer.h>
+#include <Preferences.h>
 #include "secrets.h"  // WIFI_SSID, WIFI_PASS, OTA_PASS (arquivo local, fora do git)
 #include "page.h"
 
@@ -24,14 +25,26 @@ const bool SERVO_ENABLED = true;  // false = trava total, para quando o servo es
 const int SERVO_PIN = 18;                                 // único PWM (LEDC) do projeto: LED e relé são saídas digitais
 const int SERVO_HZ = 50, SERVO_BITS = 16;                 // período de 20 ms
 const int SERVO_US_0 = 500, SERVO_US_180 = 2400;          // calibração típica do SG90
-const int GATE_MIN = 45, GATE_MAX = 135;                  // faixa inicial; ampliar só após validação física
-const int GATE_CENTER = (GATE_MIN + GATE_MAX) / 2, GATE_START = GATE_CENTER;
-const int DPS_MIN = 10, DPS_MAX = 90;                     // velocidade em graus por segundo
+const int DEFAULT_MIN = 45, DEFAULT_MAX = 135;            // faixa segura inicial; só a calibração manual amplia
+const int MIN_SPAN = 10;                                  // distância mínima entre os limites
+const int DPS_PER_PCT = 6;                                // 1% = 6 graus/s; em 100% vai direto, sem rampa
+const int GENTLE_PCT = 5;                                 // calibração e retorno ao centro: sempre devagar
+const int SERVO_EST_DPS = 400;                            // shortcut: sem sensor, a chegada é estimada (SG90 sem carga); medir se houver carga
+int gateMin = DEFAULT_MIN, gateMax = DEFAULT_MAX;         // limites calibrados, salvos na flash
+Preferences prefs;
 bool servoArmed = false;
-int gateTarget = GATE_START;  // ângulo pedido
-float gateAngle = GATE_START; // ângulo comandado agora (sem sensor: não é posição confirmada)
-int gateDps = 30;
-unsigned long lastMove = 0;
+int gateTarget = (DEFAULT_MIN + DEFAULT_MAX) / 2;  // ângulo pedido
+float gateAngle = gateTarget; // ângulo comandado agora (sem sensor: não é posição confirmada)
+int gatePct = 5;              // velocidade, %
+bool calib = false;           // calibração: único modo que passa dos limites, em passos de até 5 graus
+bool gentle = false;          // movimento atual ignora gatePct e vai devagar
+enum Sweep { NONE, ONCE, LOOP };
+Sweep sweep = NONE;           // vai e volta entre os limites
+int sweepStep = 0;
+unsigned long cycles = 0;     // idas e voltas comandadas desde o início do teste ou da dança
+unsigned long lastMove = 0, legStart = 0;
+float legDist = 0;
+int gateCenter() { return (gateMin + gateMax) / 2; }
 
 // ---------- Iluminação RGB (relé em paralelo com o botão da controladora) ----------
 const int RELAY_PIN = 25;            // DAC1/ADC2: livre neste projeto e não é pino de boot
@@ -48,22 +61,21 @@ volatile unsigned long relayEnd = 0;
 volatile bool relayEnded = false;    // avisa o loop para registrar o fim do pulso
 
 // ---------- Modo Dança ----------
-// Relógio único: danceClock avança em ciclos e servo, LED e relé calculam sua fase a partir dele.
+// LED e relé calculam sua fase pelo mesmo relógio (danceClock). O servo tem ritmo próprio, para poder chegar à velocidade máxima.
 const int DANCE_HALF_MS = 2100;         // meio ciclo a 100%; acima de RELAY_DANCE_MIN_MS para todo pulso cair no compasso
 const int RELAY_DANCE_MIN_MS = 2000;    // intervalo mínimo entre pulsos do relé na dança
 static_assert(DANCE_HALF_MS > RELAY_DANCE_MIN_MS, "meio ciclo menor que o intervalo minimo do rele");
-static_assert(3.1416f * (GATE_MAX - GATE_MIN) / 2 * 1000 / DANCE_HALF_MS <= DPS_MAX, "danca pede mais que DPS_MAX do servo");
 const unsigned long MAX_DT_MS = 100;    // se a rede travar o loop, retoma de onde parou em vez de dar um salto
 bool dancing = false;                   // sempre falso após reiniciar
 int danceSpeed = 50;                    // velocidade geral, %
 int danceAmp = 20;                      // graus para cada lado do centro
-int danceServo = 100;                   // velocidade do servo, % do ciclo
+int danceServo = 10;                    // velocidade do servo, %; multiplicada pela geral
 int danceLed = 4;                       // piscadas por ciclo
 int danceRelay = 2;                     // um pulso a cada N meios ciclos
 int useServo = 1, useLed = 1, useRelay = 1;
 struct DanceParam { const char* name; int* value; int lo, hi; };
 const DanceParam DANCE_PARAMS[] = {
-  {"speed", &danceSpeed, 1, 100}, {"amp", &danceAmp, 5, (GATE_MAX - GATE_MIN) / 2}, {"servo", &danceServo, 25, 100},
+  {"speed", &danceSpeed, 1, 100}, {"amp", &danceAmp, 5, 90}, {"servo", &danceServo, 1, 100},
   {"led", &danceLed, 1, 10},      {"relay", &danceRelay, 1, 8},
   {"useServo", &useServo, 0, 1},  {"useLed", &useLed, 0, 1},   {"useRelay", &useRelay, 0, 1},
 };
@@ -124,8 +136,54 @@ void writeServo(float deg) {
   ledcWrite(SERVO_PIN, (uint32_t)(us * ((1UL << SERVO_BITS) - 1) / 20000.0f));
 }
 
+// ---------- Movimento do servo ----------
+void stopSweep() {
+  sweep = NONE;
+  gateTarget = lroundf(gateAngle);
+}
+
+void startLeg(int target) {
+  legDist = fabsf(target - gateAngle);
+  legStart = millis();
+  gateTarget = target;
+}
+
+int sweepEnd(bool high) {
+  bool dance = dancing && useServo;
+  if (high) return dance ? min(gateMax, gateCenter() + danceAmp) : gateMax;
+  return dance ? max(gateMin, gateCenter() - danceAmp) : gateMin;
+}
+
+void startSweep(Sweep kind) {
+  sweep = kind;
+  sweepStep = 0;
+  cycles = 0;
+  gentle = false;
+  startLeg(sweepEnd(false));
+}
+
+void advanceSweep() {
+  sweepStep++;
+  if (sweep == ONCE && sweepStep >= 2) {
+    if (sweepStep == 2) { cycles = 1; startLeg(gateCenter()); }
+    else { sweep = NONE; Serial.println("Servo: curso calibrado concluido"); }
+    return;
+  }
+  if (sweepStep % 2 == 0) cycles++;
+  startLeg(sweepEnd(sweepStep % 2));
+}
+
+int movePct() {
+  if (calib || gentle) return GENTLE_PCT;
+  if (dancing && useServo) return max(1, danceServo * danceSpeed / 100);
+  return gatePct;
+}
+
 void armServo(bool on) {
   if (on == servoArmed) return;
+  sweep = NONE;
+  calib = gentle = false;
+  if (on) gateAngle = constrain(gateAngle, (float)gateMin, (float)gateMax);
   gateTarget = lroundf(gateAngle);
   if (on) {
     if (!ledcAttach(SERVO_PIN, SERVO_HZ, SERVO_BITS)) return;  // continua desativado; handleArm informa o erro
@@ -158,14 +216,14 @@ void sendState() {
   char dance[200];
   int n = snprintf(dance, sizeof dance, "{\"on\":%s,\"half\":%d", dancing ? "true" : "false", DANCE_HALF_MS);
   for (const DanceParam& p : DANCE_PARAMS) n += snprintf(dance + n, sizeof dance - n, ",\"%s\":%d", p.name, *p.value);
-  char json[600];
+  char json[800];
   snprintf(json, sizeof json,
            "{\"mode\":\"%s\",\"led\":%s,\"ms\":%d,"
-           "\"gate\":{\"armed\":%s,\"target\":%d,\"angle\":%ld,\"dps\":%d,\"min\":%d,\"max\":%d},"
+           "\"gate\":{\"armed\":%s,\"target\":%d,\"angle\":%ld,\"pct\":%d,\"min\":%d,\"max\":%d,\"calib\":%s,\"sweep\":%d,\"cycles\":%lu},"
            "\"rgb\":{\"count\":%lu,\"lock\":%d},\"dance\":%s},"
            "\"rssi\":%d,\"uptime\":%lu,\"ip\":\"%s\"}",
            modeName(), ledOn ? "true" : "false", blinkMs, servoArmed ? "true" : "false", gateTarget,
-           lroundf(gateAngle), gateDps, GATE_MIN, GATE_MAX, relayCount, RELAY_LOCK_MS, dance, WiFi.RSSI(), millis() / 1000,
+           lroundf(gateAngle), gatePct, gateMin, gateMax, calib ? "true" : "false", sweep, cycles, relayCount, RELAY_LOCK_MS, dance, WiFi.RSSI(), millis() / 1000,
            WiFi.localIP().toString().c_str());
   server.send(200, "application/json", json);
 }
@@ -175,7 +233,7 @@ void stopDance() {
   dancing = false;
   if (esp_timer_stop(relayTimer) == ESP_OK) relayRelease(nullptr);  // havia pulso em andamento: solta já
   if (useLed) { mode = OFF; setLed(false); }
-  if (useServo) gateTarget = GATE_CENTER;  // volta na velocidade normal do servo
+  if (useServo) { sweep = NONE; gentle = true; gateTarget = gateCenter(); }
   Serial.println("Danca: parada");
 }
 
@@ -186,10 +244,12 @@ void handleDance() {
   for (const DanceParam& p : DANCE_PARAMS)
     if (server.hasArg(p.name) && (!intArg(p.name, v) || v < p.lo || v > p.hi)) { reject(400, "parametro da danca fora da faixa"); return; }
   if (!on.isEmpty() && on != "1") { reject(400, "use on=1 ou on=0"); return; }
-  bool hadLed = useLed;
+  if (calib && (on == "1" || (dancing && server.arg("useServo") == "1"))) { reject(409, "conclua a calibracao antes"); return; }
+  bool hadLed = useLed, hadServo = useServo;
   for (const DanceParam& p : DANCE_PARAMS)
     if (server.hasArg(p.name)) { intArg(p.name, *p.value); Serial.printf("Danca: %s = %d\n", p.name, *p.value); }
   if (dancing && hadLed && !useLed) { mode = OFF; setLed(false); }
+  if (dancing && hadServo && !useServo) stopSweep();
   if (dancing && server.hasArg("relay")) danceTick = (long)(danceClock * 2 / danceRelay);  // trocar o intervalo não dispara pulso
   if (on == "1" && !dancing) {
     if (useServo && !SERVO_ENABLED) { reject(409, "servo desativado no firmware"); return; }
@@ -197,6 +257,7 @@ void handleDance() {
       armServo(true);
       if (!servoArmed) { reject(500, "falha ao iniciar o PWM do servo"); return; }
     }
+    stopSweep();
     danceClock = 0;
     danceTick = -1;
     lastDance = millis();
@@ -225,24 +286,77 @@ void handleSpeed() {
 }
 
 void handleGate() {
-  if (!servoArmed) { reject(409, "servo desativado: ative antes de mover"); return; }
   String a = server.arg("a");
-  int deg;
-  if (a == "open") gateTarget = GATE_MAX;
-  else if (a == "close") gateTarget = GATE_MIN;
-  else if (a == "stop") gateTarget = lroundf(gateAngle);
-  else if (intArg("deg", deg)) gateTarget = constrain(deg, GATE_MIN, GATE_MAX);
-  else { reject(400, "use a=open|close|stop ou deg=45..135"); return; }
+  if (a == "halt") {  // corta o sinal: é o que para o servo mesmo quando ele já recebeu o destino final
+    stopDance();
+    armServo(false);
+    Serial.println("Servo: PARADA IMEDIATA");
+    sendState();
+    return;
+  }
+  if (!servoArmed) { reject(409, "servo desativado: ative antes de mover"); return; }
+  int deg, jog;
+  bool isSweep = a == "sweep" || a == "loop";
+  if (isSweep && calib) { reject(409, "conclua a calibracao antes"); return; }
+  int target;
+  if (isSweep) target = 0;
+  else if (a == "open") target = gateMax;
+  else if (a == "close") target = gateMin;
+  else if (a == "center") target = gateCenter();
+  else if (a == "stop") target = lroundf(gateAngle);
+  else if (intArg("deg", deg)) target = constrain(deg, gateMin, gateMax);
+  else if (intArg("jog", jog) && abs(jog) >= 1 && abs(jog) <= 5) {
+    if (!calib) { reject(409, "entre na calibracao antes"); return; }
+    target = constrain((int)lroundf(gateAngle) + jog, 0, 180);  // a partir de onde está: toques rápidos não se acumulam
+  } else { reject(400, "use a=open|close|center|stop|sweep|loop|halt, deg ou jog=-5..5"); return; }
   if (dancing) useServo = 0;  // comando manual assume o servo
-  Serial.printf("Portao: comando %s, de %ld para %d graus\n", a.isEmpty() ? "posicao" : a.c_str(), lroundf(gateAngle), gateTarget);
+  gentle = false;
+  if (isSweep) startSweep(a == "loop" ? LOOP : ONCE);
+  else { sweep = NONE; gateTarget = target; }
+  Serial.printf("Servo: comando %s, de %ld para %d graus, %d%%\n", a.isEmpty() ? "posicao" : a.c_str(), lroundf(gateAngle), gateTarget, movePct());
   sendState();
 }
 
 void handleGateSpeed() {
   int v;
-  if (!intArg("dps", v)) { reject(400, "use dps=10..90"); return; }
-  gateDps = constrain(v, DPS_MIN, DPS_MAX);
-  Serial.printf("Portao: velocidade %d graus/s\n", gateDps);
+  if (!intArg("pct", v) || v < 1 || v > 100) { reject(400, "use pct=1..100"); return; }
+  gatePct = v;
+  Serial.printf("Servo: velocidade %d%%\n", gatePct);
+  sendState();
+}
+
+void handleCalib() {
+  String on = server.arg("on");
+  if (on != "0" && on != "1") { reject(400, "use on=1 ou on=0"); return; }
+  if (on == "1") {
+    if (!servoArmed) { reject(409, "servo desativado: ative antes de calibrar"); return; }
+    if (dancing) useServo = 0;
+    stopSweep();
+    calib = true;
+  } else if (calib) {
+    calib = false;
+    gentle = true;
+    gateTarget = constrain(gateTarget, gateMin, gateMax);
+  }
+  Serial.printf("Servo: calibracao %s\n", calib ? "iniciada" : "encerrada");
+  sendState();
+}
+
+// Só grava o ângulo em que o servo está, já alcançado passo a passo na calibração.
+void handleLimit() {
+  String set = server.arg("set");
+  if (!calib) { reject(409, "entre na calibracao antes"); return; }
+  if (gateAngle != gateTarget) { reject(409, "aguarde o servo parar"); return; }
+  int lo = gateMin, hi = gateMax;
+  if (set == "min") lo = gateTarget;
+  else if (set == "max") hi = gateTarget;
+  else if (set == "reset") { lo = DEFAULT_MIN; hi = DEFAULT_MAX; }
+  else { reject(400, "use set=min|max|reset"); return; }
+  if (hi - lo < MIN_SPAN) { reject(400, "o minimo precisa ficar pelo menos 10 graus abaixo do maximo"); return; }
+  if (!prefs.putInt("min", lo) || !prefs.putInt("max", hi)) { reject(500, "falha ao salvar os limites"); return; }
+  gateMin = lo;
+  gateMax = hi;
+  Serial.printf("Servo: limites salvos, %d a %d graus\n", gateMin, gateMax);
   sendState();
 }
 
@@ -273,6 +387,12 @@ void setup() {
   pinMode(SERVO_PIN, OUTPUT);
   digitalWrite(SERVO_PIN, LOW);  // servo desativado até comando explícito
 
+  prefs.begin("servo");
+  int lo = prefs.getInt("min", DEFAULT_MIN), hi = prefs.getInt("max", DEFAULT_MAX);
+  if (lo >= 0 && hi <= 180 && hi - lo >= MIN_SPAN) { gateMin = lo; gateMax = hi; }
+  gateAngle = gateTarget = gateCenter();
+  Serial.printf("Servo: limites %d a %d graus\n", gateMin, gateMax);
+
   WiFi.mode(WIFI_STA);
   WiFi.setHostname("esp32-led");
   WiFi.begin(WIFI_SSID, WIFI_PASS);
@@ -298,6 +418,8 @@ void setup() {
   server.on("/api/speed", HTTP_POST, handleSpeed);
   server.on("/api/gate", HTTP_POST, handleGate);
   server.on("/api/gate/speed", HTTP_POST, handleGateSpeed);
+  server.on("/api/gate/calib", HTTP_POST, handleCalib);
+  server.on("/api/gate/limit", HTTP_POST, handleLimit);
   server.on("/api/gate/arm", HTTP_POST, handleArm);
   server.on("/api/dance", HTTP_POST, handleDance);
   server.on("/api/rgb/press", HTTP_POST, handleRgb);
@@ -320,7 +442,7 @@ void loop() {
     wifiUp = !wifiUp;
     Serial.printf("Wi-Fi %s | rele %s\n", wifiUp ? "reconectado" : "caiu, reconectando",
                   digitalRead(RELAY_PIN) == RELAY_ON_LEVEL ? "ACIONADO" : "desligado");
-    if (!wifiUp) stopDance();  // sem rede o botão Parar não chega
+    if (!wifiUp) { if (!(dancing && useServo)) stopSweep(); stopDance(); }  // sem rede o botão Parar não chega
   }
   if (dancing) {
     danceClock += min(now - lastDance, MAX_DT_MS) * danceSpeed / 100.0 / (2 * DANCE_HALF_MS);
@@ -337,7 +459,6 @@ void loop() {
         Serial.println("ERRO: falha no temporizador do rele");
     }
   }
-  bool danceMoves = dancing && useServo;
   if (mode == BLINK && !(dancing && useLed) && now - lastToggle >= (unsigned long)blinkMs) {
     lastToggle = now;
     setLed(!ledOn);
@@ -345,18 +466,16 @@ void loop() {
   // Movimento suave pelo tempo real decorrido: velocidade não depende do ritmo do loop.
   // 20 ms = um período do PWM; atualizar mais rápido que isso não chega ao servo.
   if (servoArmed && now - lastMove >= 20) {
-    float maxStep = (danceMoves ? DPS_MAX : gateDps) * min(now - lastMove, MAX_DT_MS) / 1000.0f;
+    if (dancing && useServo && sweep == NONE) startSweep(LOOP);
+    else if (sweep != NONE && gateAngle == gateTarget && now - legStart >= legDist * 1000 / SERVO_EST_DPS + 50) advanceSweep();
+    int pct = movePct();
+    float maxStep = pct >= 100 ? 180 : pct * DPS_PER_PCT * min(now - lastMove, MAX_DT_MS) / 1000.0f;
     lastMove = now;
-    float goal = gateTarget;
-    if (danceMoves) {
-      goal = GATE_CENTER + danceAmp * sin(2 * PI * danceClock * danceServo / 100.0);
-      gateTarget = lroundf(goal);
-    }
-    float diff = goal - gateAngle;
+    float diff = gateTarget - gateAngle;
     if (diff != 0) {
-      gateAngle = fabsf(diff) <= maxStep ? goal : gateAngle + (diff > 0 ? maxStep : -maxStep);
+      gateAngle = fabsf(diff) <= maxStep ? gateTarget : gateAngle + (diff > 0 ? maxStep : -maxStep);
       writeServo(gateAngle);
-      if (!danceMoves && gateAngle == gateTarget) Serial.printf("Portao: angulo comandado chegou a %d graus\n", gateTarget);
+      if (sweep == NONE && gateAngle == gateTarget) Serial.printf("Servo: angulo comandado chegou a %d graus\n", gateTarget);
     }
   }
 }
